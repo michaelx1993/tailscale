@@ -1,0 +1,10 @@
+FROM alpine:3.21
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata curl iproute2 iptables && \
+    mkdir -p /app /certs
+ARG TARGETOS
+ARG TARGETARCH
+COPY ${TARGETOS}_${TARGETARCH}/derper /app/derper
+RUN chmod +x /app/derper && ln -s /app/derper /usr/local/bin/derper
+EXPOSE 443/tcp 3478/udp 8443/tcp 18443/tcp
+CMD ["/app/derper"]

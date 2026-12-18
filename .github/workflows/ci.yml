@@ -1,0 +1,124 @@
+name: CI Build
+
+on:
+  push:
+    branches:
+      - main
+      - "custom/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Tailscale Go toolchain revision
+        id: tsgo
+        run: |
+          REV=$(tr -d '[:space:]' < go.toolchain.rev)
+          echo "rev=${REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Tailscale Go toolchain and Go caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/tsgo
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: tsgo-linux-amd64-${{ steps.tsgo.outputs.rev }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            tsgo-linux-amd64-${{ steps.tsgo.outputs.rev }}-
+
+      - name: Install Tailscale Go toolchain
+        run: |
+          if [ ! -x /tmp/tsgo/bin/go ]; then
+            mkdir -p /tmp/tsgo
+            curl --retry 3 -fL "https://github.com/tailscale/go/releases/download/build-${{ steps.tsgo.outputs.rev }}/linux-amd64.tar.gz" \
+              | tar -C /tmp/tsgo --strip-components=1 -xz
+          fi
+          echo "/tmp/tsgo/bin" >> "$GITHUB_PATH"
+          /tmp/tsgo/bin/go version
+
+      - name: Run derp and derper unit tests
+        run: go test -short ./cmd/derper/... ./derp/...
+
+      - name: Build derper and tailscale binaries (linux amd64 + arm64)
+        run: |
+          mkdir -p dist/linux_amd64 dist/linux_arm64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/derper ./cmd/derper
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/derper ./cmd/derper
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/tailscale ./cmd/tailscale
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/tailscaled ./cmd/tailscaled
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/tailscale ./cmd/tailscale
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/tailscaled ./cmd/tailscaled
+
+      - name: Smoke test linux/amd64 binaries
+        run: |
+          OUT=$(./dist/linux_amd64/derper -h 2>&1 || true)
+          echo "$OUT" | grep -q "verify-clients"
+          ./dist/linux_amd64/tailscale version
+          ./dist/linux_amd64/tailscaled --version
+
+      - name: Upload binary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-derper-binaries
+          path: |
+            dist/linux_amd64/*
+            dist/linux_arm64/*
+
+      - name: Set up Docker Buildx
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare derper image tags
+        if: github.event_name != 'pull_request'
+        id: meta
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/derper"
+          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          SHA_SHORT="${GITHUB_SHA::8}"
+          TAGS="${REPO}:sha-${SHA_SHORT}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAGS="${TAGS},${REPO}:${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS="${TAGS},${REPO}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch derper image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./dist
+          file: ./Dockerfile.derper
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
