@@ -1,4 +1,4 @@
-name: CI Build
+name: derper CI & Binary Release
 
 on:
   push:
@@ -6,24 +6,33 @@ on:
       - main
       - "custom/**"
     tags:
+      - "derper-*"
+      - "custom-*"
       - "v*"
+  release:
+    types:
+      - published
   pull_request:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to publish derper binaries to GitHub Releases (e.g. derper-v0.1.0)."
+        required: false
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: derper-ci-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'release' && inputs.release_tag == '' }}
 
 permissions:
-  contents: read
-  packages: write
+  contents: write
 
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,65 +69,101 @@ jobs:
       - name: Run derp and derper unit tests
         run: go test -short ./cmd/derper/... ./derp/...
 
-      - name: Build derper and tailscale binaries (linux amd64 + arm64)
+      - name: Build static derper binaries
         run: |
-          mkdir -p dist/linux_amd64 dist/linux_arm64
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/derper ./cmd/derper
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/derper ./cmd/derper
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/tailscale ./cmd/tailscale
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/linux_amd64/tailscaled ./cmd/tailscaled
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/tailscale ./cmd/tailscale
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/linux_arm64/tailscaled ./cmd/tailscaled
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build_dist.sh -o dist/derper-linux-amd64 ./cmd/derper
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build_dist.sh -o dist/derper-linux-arm64 ./cmd/derper
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 ./build_dist.sh -o dist/derper-darwin-arm64 ./cmd/derper
+          chmod +x dist/derper-*
+          (cd dist && sha256sum derper-* > SHA256SUMS)
+          cat dist/SHA256SUMS
 
-      - name: Smoke test linux/amd64 binaries
+      - name: Smoke test linux/amd64 derper binary
         run: |
-          OUT=$(./dist/linux_amd64/derper -h 2>&1 || true)
+          ./dist/derper-linux-amd64 -version
+          OUT=$(./dist/derper-linux-amd64 -h 2>&1 || true)
           echo "$OUT" | grep -q "verify-clients"
-          ./dist/linux_amd64/tailscale version
-          ./dist/linux_amd64/tailscaled --version
+          echo "$OUT" | grep -q "verify-client-url"
 
-      - name: Upload binary artifacts
+      - name: Upload CI binary artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: tailscale-derper-binaries
+          name: derper-binaries
           path: |
-            dist/linux_amd64/*
-            dist/linux_arm64/*
+            dist/derper-linux-amd64
+            dist/derper-linux-arm64
+            dist/derper-darwin-arm64
+            dist/SHA256SUMS
 
-      - name: Set up Docker Buildx
-        if: github.event_name != 'pull_request'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Prepare derper image tags
+      - name: Resolve release tag
         if: github.event_name != 'pull_request'
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/derper"
-          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
-          SHA_SHORT="${GITHUB_SHA::8}"
-          TAGS="${REPO}:sha-${SHA_SHORT}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAGS="${TAGS},${REPO}:${GITHUB_REF_NAME}"
-          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
-            TAGS="${TAGS},${REPO}:latest"
+          REL_TAG=""
+          if [ -n "${INPUT_TAG}" ]; then
+            REL_TAG="${INPUT_TAG}"
+          elif [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${EVENT_RELEASE_TAG}" ]; then
+            REL_TAG="${EVENT_RELEASE_TAG}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            REL_TAG="${GITHUB_REF_NAME}"
           fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push multi-arch derper image
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: ./dist
-          file: ./Dockerfile.derper
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Publish derper binaries to GitHub Release
+        if: github.event_name != 'pull_request' && steps.meta.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          VER_OUT=$(./dist/derper-linux-amd64 -version | head -n 3)
+          SUMS=$(cat dist/SHA256SUMS)
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## derper Static Binaries (\`${REL_TAG}\`)
+
+          ### Quick Download & Upgrade (Linux x86_64 systemd)
+          \`\`\`bash
+          curl -fL https://github.com/${GITHUB_REPOSITORY}/releases/download/${REL_TAG}/derper-linux-amd64 -o /usr/local/bin/derper
+          chmod +x /usr/local/bin/derper
+          /usr/local/bin/derper -version
+          \`\`\`
+
+          ### Version Info
+          \`\`\`
+          ${VER_OUT}
+          \`\`\`
+
+          ### SHA256 Checksums
+          \`\`\`
+          ${SUMS}
+          \`\`\`
+          EOF
+
+          if gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" \
+              dist/derper-linux-amd64 \
+              dist/derper-linux-arm64 \
+              dist/derper-darwin-arm64 \
+              dist/SHA256SUMS \
+              --clobber \
+              --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${REL_TAG}" --notes-file dist/RELEASE_NOTES.md --repo "${GITHUB_REPOSITORY}"
+          else
+            PRE_FLAG=""
+            case "${REL_TAG}" in
+              *-alpha*|*-beta*|*-rc*) PRE_FLAG="--prerelease" ;;
+            esac
+            gh release create "${REL_TAG}" \
+              dist/derper-linux-amd64 \
+              dist/derper-linux-arm64 \
+              dist/derper-darwin-arm64 \
+              dist/SHA256SUMS \
+              --target "${GITHUB_SHA}" \
+              --title "${REL_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              ${PRE_FLAG} \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
