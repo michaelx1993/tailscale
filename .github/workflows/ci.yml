@@ -46,7 +46,7 @@ jobs:
           echo "rev=${REV}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Tailscale Go toolchain and Go caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             /tmp/tsgo
