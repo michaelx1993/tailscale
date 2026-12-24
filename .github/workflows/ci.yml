@@ -87,7 +87,7 @@ jobs:
           echo "$OUT" | grep -q "verify-client-url"
 
       - name: Upload CI binary artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: derper-binaries
           path: |
